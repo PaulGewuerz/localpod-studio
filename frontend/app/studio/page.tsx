@@ -513,7 +513,13 @@ function StudioInner() {
   const [characterLimit, setCharacterLimit] = useState<number | null>(null)
   const [creditBalance, setCreditBalance] = useState(0)
   const [resetsAt, setResetsAt] = useState<string | null>(null)
-  const [creditsPurchased, setCreditsPurchased] = useState(false)
+  const [creditPurchaseStatus, setCreditPurchaseStatus] = useState<'checking' | 'fulfilled' | 'unverified' | null>(null)
+  const [creditCheckoutLoading, setCreditCheckoutLoading] = useState<'25k' | '50k' | null>(null)
+  const [creditCheckoutError, setCreditCheckoutError] = useState<string | null>(null)
+  const creditBalanceRevision = useRef(0)
+  const isCreditReturn = searchParams.get('credits') === 'success'
+  const creditSessionId = isCreditReturn ? searchParams.get('session_id') : null
+  const creditOrgId = me?.org.id
 
   // New Episode form state
   const [epMode, setEpMode] = useState<'ai' | 'url' | 'upload'>('ai')
@@ -638,9 +644,6 @@ const showNotesRef = useRef<HTMLDivElement>(null)
         const validNavKeys: NavKey[] = ['dashboard', 'new', 'episodes', 'analytics', 'billing', 'shows', 'dist', 'settings', 'ads']
         if (navParam && validNavKeys.includes(navParam)) setActiveNav(navParam)
 
-        // Returned from a successful add-on credit purchase (Stripe success_url).
-        if (searchParams.get('credits') === 'success') setCreditsPurchased(true)
-
         // Load voices
         const vRes = await fetch(`${API_URL}/voices`, {
           headers: { Authorization: `Bearer ${session.access_token}` },
@@ -652,11 +655,73 @@ const showNotesRef = useRef<HTMLDivElement>(null)
     })
   }, [router, searchParams])
 
+  // Only confirm a purchase after the server can see this session's
+  // fulfilled purchase record. Another purchase or a usage change isn't proof.
+  useEffect(() => {
+    if (!isCreditReturn || !creditOrgId) return
+    const controller = new AbortController()
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+
+    let attempts = 0
+    async function verifyPurchase(sessionId: string) {
+      if (controller.signal.aborted) return
+      attempts += 1
+      try {
+        const token = await getToken()
+        if (controller.signal.aborted) return
+        const res = await fetch(`${API_URL}/billing/credit-purchases/${encodeURIComponent(sessionId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+        })
+        if (controller.signal.aborted) return
+        if (res.ok) {
+          const data = await res.json()
+          if (controller.signal.aborted) return
+          if (data.status === 'fulfilled') {
+            creditBalanceRevision.current += 1
+            if (typeof data.creditBalance === 'number') setCreditBalance(data.creditBalance)
+            setCreditPurchaseStatus('fulfilled')
+            setEpisodeRefreshKey(key => key + 1)
+            return
+          }
+        } else if (res.status < 500 && res.status !== 429) {
+          setCreditPurchaseStatus('unverified')
+          return
+        }
+      } catch {
+        // Brief API or network failures shouldn't override eventual fulfillment.
+      }
+      if (controller.signal.aborted) return
+      if (attempts < 10) {
+        retryTimer = setTimeout(() => void verifyPurchase(sessionId), 2000)
+      } else {
+        setCreditPurchaseStatus('unverified')
+      }
+    }
+
+    if (creditSessionId) {
+      void Promise.resolve().then(() => {
+        if (controller.signal.aborted) return
+        setCreditPurchaseStatus('checking')
+        void verifyPurchase(creditSessionId)
+      })
+    } else {
+      void Promise.resolve().then(() => {
+        if (!controller.signal.aborted) setCreditPurchaseStatus('unverified')
+      })
+    }
+    return () => {
+      controller.abort()
+      if (retryTimer) clearTimeout(retryTimer)
+    }
+  }, [creditOrgId, creditSessionId, isCreditReturn])
+
   // ── Load episodes ────────────────────────────────────────────────────────────
 
   useEffect(() => {
     async function load() {
       setLoadingEpisodes(true)
+      const balanceRevision = creditBalanceRevision.current
       try {
         const token = await getToken()
         const url = activeShowId
@@ -671,7 +736,7 @@ const showNotesRef = useRef<HTMLDivElement>(null)
           const data = await usageRes.json()
           setMonthlyCharacters(data.monthlyCharacters)
           if (typeof data.characterLimit === 'number') setCharacterLimit(data.characterLimit)
-          if (typeof data.creditBalance === 'number') setCreditBalance(data.creditBalance)
+          if (balanceRevision === creditBalanceRevision.current && typeof data.creditBalance === 'number') setCreditBalance(data.creditBalance)
           if (typeof data.resetsAt === 'string') setResetsAt(data.resetsAt)
         }
       } catch { /* silent */ }
@@ -1047,8 +1112,9 @@ const showNotesRef = useRef<HTMLDivElement>(null)
   }
 
   async function handleBuyCredits(pack: '25k' | '50k') {
-    setPortalLoading(true)
-    setPortalError(null)
+    if (creditCheckoutLoading || (isCreditReturn && creditPurchaseStatus === 'checking')) return
+    setCreditCheckoutLoading(pack)
+    setCreditCheckoutError(null)
     try {
       const token = await getToken()
       const res = await fetch(`${API_URL}/billing/buy-credits`, {
@@ -1056,12 +1122,14 @@ const showNotesRef = useRef<HTMLDivElement>(null)
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ pack }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || 'Failed to start checkout')
+      const data = await res.json().catch(() => null)
+      if (!res.ok || typeof data?.url !== 'string') {
+        throw new Error('Could not open checkout. Please try again.')
+      }
       window.location.href = data.url
-    } catch (err: unknown) {
-      setPortalError(err instanceof Error ? err.message : 'Something went wrong')
-      setPortalLoading(false)
+    } catch {
+      setCreditCheckoutError('Could not open checkout. Please try again.')
+      setCreditCheckoutLoading(null)
     }
   }
 
@@ -1746,20 +1814,23 @@ const showNotesRef = useRef<HTMLDivElement>(null)
                           <button
                             type="button"
                             onClick={() => handleBuyCredits('25k')}
-                            disabled={portalLoading}
+                            disabled={!!creditCheckoutLoading || (isCreditReturn && creditPurchaseStatus === 'checking')}
                             className="px-3.5 py-1.5 bg-[var(--ink)] text-white text-[12px] font-semibold rounded-[4px] hover:bg-[#2a2825] disabled:opacity-50 transition-colors"
                           >
-                            +25,000 characters — $15
+                            {creditCheckoutLoading === '25k' ? 'Opening checkout…' : '+25,000 characters — $15'}
                           </button>
                           <button
                             type="button"
                             onClick={() => handleBuyCredits('50k')}
-                            disabled={portalLoading}
+                            disabled={!!creditCheckoutLoading || (isCreditReturn && creditPurchaseStatus === 'checking')}
                             className="px-3.5 py-1.5 border border-[var(--rule)] text-[var(--ink)] text-[12px] font-semibold rounded-[4px] hover:border-[var(--ink)] disabled:opacity-50 transition-colors"
                           >
-                            +50,000 characters — $25
+                            {creditCheckoutLoading === '50k' ? 'Opening checkout…' : '+50,000 characters — $25'}
                           </button>
                         </div>
+                        {creditCheckoutError && (
+                          <p role="alert" className="mt-3 text-[12px] text-[var(--accent)]">{creditCheckoutError}</p>
+                        )}
                       </div>
                     )}
                     {generateError && (
@@ -1866,12 +1937,13 @@ const showNotesRef = useRef<HTMLDivElement>(null)
           {/* ── BILLING ───────────────────────────────────────────────── */}
           {activeNav === 'billing' && (
             <div className="max-w-lg">
-              {creditsPurchased && (
-                <div className="bg-[#eef7ee] border border-[#cfe6cf] rounded-[8px] px-6 py-4 mb-4">
-                  <div className="text-[13px] text-[#2f6b2f]">
-                    <span className="font-semibold">Credits added.</span>{' '}
-                    Your add-on characters are now available below. If the balance hasn&apos;t updated yet, give it a moment and refresh.
-                  </div>
+              {isCreditReturn && (
+                <div role="status" className={`border rounded-[8px] px-6 py-4 mb-4 text-[13px] ${creditPurchaseStatus === 'fulfilled' ? 'bg-[#eef7ee] border-[#cfe6cf] text-[#2f6b2f]' : 'bg-white border-[var(--rule)] text-[var(--ink)]'}`}>
+                  {creditPurchaseStatus === 'fulfilled'
+                    ? 'Credits added. Your updated balance is below.'
+                    : creditPurchaseStatus === 'unverified'
+                      ? 'We couldn’t confirm your credits yet. If Stripe charged you, refresh this page in a moment or contact support before buying again.'
+                      : 'Checking your payment and updating your balance…'}
                 </div>
               )}
               {cancelPending && (
@@ -1927,19 +1999,22 @@ const showNotesRef = useRef<HTMLDivElement>(null)
                   <div className="flex flex-wrap gap-2">
                     <button
                       onClick={() => handleBuyCredits('25k')}
-                      disabled={portalLoading}
+                      disabled={!!creditCheckoutLoading || (isCreditReturn && creditPurchaseStatus === 'checking')}
                       className="px-5 py-2.5 bg-[var(--ink)] text-white text-[13px] font-semibold rounded-[6px] hover:bg-[#2a2825] disabled:opacity-50 transition-colors"
                     >
-                      +25,000 characters — $15
+                      {creditCheckoutLoading === '25k' ? 'Opening checkout…' : '+25,000 characters — $15'}
                     </button>
                     <button
                       onClick={() => handleBuyCredits('50k')}
-                      disabled={portalLoading}
+                      disabled={!!creditCheckoutLoading || (isCreditReturn && creditPurchaseStatus === 'checking')}
                       className="px-5 py-2.5 border border-[var(--rule)] text-[var(--ink)] text-[13px] font-semibold rounded-[6px] hover:border-[var(--ink)] disabled:opacity-50 transition-colors"
                     >
-                      +50,000 characters — $25
+                      {creditCheckoutLoading === '50k' ? 'Opening checkout…' : '+50,000 characters — $25'}
                     </button>
                   </div>
+                  {creditCheckoutError && (
+                    <p role="alert" className="mt-3 text-[12px] text-[var(--accent)]">{creditCheckoutError}</p>
+                  )}
                 </div>
               )}
 

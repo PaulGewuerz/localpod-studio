@@ -158,25 +158,7 @@ async function generateDraftEpisode({ org, show, voiceElevenLabsId, articleText,
     console.log('[TTS normalize] first 200 chars:', processedText.slice(0, 200));
   }
 
-  // Enforce monthly character limit, backed by any add-on credit balance.
-  const now = new Date();
-  const { periodStart } = resolveBillingPeriod(org.subscription?.currentPeriodStart, now);
-  const usage = await prisma.episode.aggregate({
-    where: { show: { organizationId: org.id }, createdAt: { gte: periodStart }, characterCount: { not: null } },
-    _sum: { characterCount: true },
-  });
-  const usedChars = usage._sum.characterCount ?? 0;
-  const characterLimit = characterLimitForPlan(org.subscription?.plan);
-  const { monthlyRemaining, total } = remainingAllowance({
-    characterLimit,
-    usedChars,
-    creditBalance: org.subscription?.creditBalance ?? 0,
-  });
-  if (processedText.length > total) {
-    throw new GenerationError('character_limit_exceeded', 'character_limit_exceeded', 402);
-  }
-  // Characters beyond the monthly allowance are drawn from add-on credits, decremented after commit.
-  const creditsToConsume = Math.max(0, processedText.length - monthlyRemaining);
+  await checkCharacterAllowance(org.id, processedText.length);
 
   // Long scripts are chunked across multiple TTS calls and stitched — no upper
   // length limit here beyond the monthly character cap enforced above.
@@ -205,23 +187,18 @@ async function generateDraftEpisode({ org, show, voiceElevenLabsId, articleText,
 
   const voice = await prisma.voice.findUnique({ where: { elevenLabsId: voiceElevenLabsId } });
 
-  const episode = await prisma.episode.create({
-    data: {
-      id: episodeId,
-      title: title || 'Untitled Episode',
-      description: description || null,
-      scriptText: processedText,
-      characterCount: processedText.length,
-      paragraphMeta: paragraphMeta ? JSON.stringify(paragraphMeta) : null,
-      audioUrl: publicUrl,
-      status: 'draft',
-      showId: show.id,
-      ...(voice ? { voiceId: voice.id } : {}),
-    },
+  return commitGeneratedEpisode(org.id, storagePath, {
+    id: episodeId,
+    title: title || 'Untitled Episode',
+    description: description || null,
+    scriptText: processedText,
+    characterCount: processedText.length,
+    paragraphMeta: paragraphMeta ? JSON.stringify(paragraphMeta) : null,
+    audioUrl: publicUrl,
+    status: 'draft',
+    showId: show.id,
+    ...(voice ? { voiceId: voice.id } : {}),
   });
-
-  await consumeCredits(org, creditsToConsume);
-  return episode;
 }
 
 /**
@@ -362,25 +339,7 @@ async function generateDigestEpisode({ org, show, voiceElevenLabsId, segments, t
     offset += seg.length + SEPARATOR.length;
   });
 
-  // Enforce monthly character limit, backed by any add-on credit balance.
-  const now = new Date();
-  const { periodStart } = resolveBillingPeriod(org.subscription?.currentPeriodStart, now);
-  const usage = await prisma.episode.aggregate({
-    where: { show: { organizationId: org.id }, createdAt: { gte: periodStart }, characterCount: { not: null } },
-    _sum: { characterCount: true },
-  });
-  const usedChars = usage._sum.characterCount ?? 0;
-  const characterLimit = characterLimitForPlan(org.subscription?.plan);
-  const { monthlyRemaining, total } = remainingAllowance({
-    characterLimit,
-    usedChars,
-    creditBalance: org.subscription?.creditBalance ?? 0,
-  });
-  if (processedText.length > total) {
-    throw new GenerationError('character_limit_exceeded', 'character_limit_exceeded', 402);
-  }
-  // Characters beyond the monthly allowance are drawn from add-on credits, decremented after commit.
-  const creditsToConsume = Math.max(0, processedText.length - monthlyRemaining);
+  await checkCharacterAllowance(org.id, processedText.length);
 
   const response = await fetch(`${ELEVENLABS_API_URL}/${voiceElevenLabsId}/with-timestamps`, {
     method: 'POST',
@@ -442,39 +401,82 @@ async function generateDigestEpisode({ org, show, voiceElevenLabsId, segments, t
     durationSec,
   });
 
-  const episode = await prisma.episode.create({
-    data: {
-      id: episodeId,
-      title: title || 'Untitled Episode',
-      description: description || null,
-      scriptText: processedText,
-      characterCount: processedText.length,
-      paragraphMeta: paragraphMeta ? JSON.stringify(paragraphMeta) : null,
-      audioUrl: publicUrl,
-      status: 'draft',
-      showId: show.id,
-      ...(voice ? { voiceId: voice.id } : {}),
-      ...(ads ? { adAssignments: JSON.stringify(ads.adAssignments), adMarkers: JSON.stringify(ads.adMarkers) } : {}),
-    },
+  return commitGeneratedEpisode(org.id, storagePath, {
+    id: episodeId,
+    title: title || 'Untitled Episode',
+    description: description || null,
+    scriptText: processedText,
+    characterCount: processedText.length,
+    paragraphMeta: paragraphMeta ? JSON.stringify(paragraphMeta) : null,
+    audioUrl: publicUrl,
+    status: 'draft',
+    showId: show.id,
+    ...(voice ? { voiceId: voice.id } : {}),
+    ...(ads ? { adAssignments: JSON.stringify(ads.adAssignments), adMarkers: JSON.stringify(ads.adMarkers) } : {}),
   });
-
-  await consumeCredits(org, creditsToConsume);
-  return episode;
 }
 
-// Decrement the org's non-expiring add-on credit balance once an episode has been
-// committed. `amount` is the portion of the script that exceeded the monthly plan
-// allowance (0 when the allowance covered it). Best-effort: a failure here must not
-// undo a successfully generated episode, so we log rather than throw.
-async function consumeCredits(org, amount) {
-  if (!amount || amount <= 0 || !org.subscription) return;
+// Cheap preflight avoids rendering when the request is already over quota.
+async function checkCharacterAllowance(organizationId, characters) {
+  const subscription = await prisma.subscription.findUnique({ where: { organizationId } });
+  await getAddOnDebit(prisma, organizationId, subscription, characters, new Date());
+}
+
+async function getAddOnDebit(db, organizationId, subscription, characters, now) {
+  if (!subscription) {
+    throw new GenerationError('Active subscription required', 'subscription_required', 403);
+  }
+  const { periodStart } = resolveBillingPeriod(subscription.currentPeriodStart, now);
+  const usage = await db.episode.aggregate({
+    where: { show: { organizationId }, createdAt: { gte: periodStart }, characterCount: { not: null } },
+    _sum: { characterCount: true },
+  });
+  const { monthlyRemaining, total } = remainingAllowance({
+    characterLimit: characterLimitForPlan(subscription.plan),
+    usedChars: usage._sum.characterCount ?? 0,
+    creditBalance: subscription.creditBalance,
+  });
+  if (characters > total) {
+    throw new GenerationError('character_limit_exceeded', 'character_limit_exceeded', 402);
+  }
+  return Math.max(0, characters - monthlyRemaining);
+}
+
+// Reserve no provider time under lock. Re-read the allowance after taking the
+// per-organization subscription lock, then save the draft and debit together.
+// At ReadCommitted the usage query also sees a draft committed by the last
+// request holding this lock, including requests that needed no add-on debit.
+async function commitGeneratedEpisode(organizationId, storagePath, data) {
   try {
-    await prisma.subscription.update({
-      where: { organizationId: org.id },
-      data: { creditBalance: { decrement: amount } },
-    });
+    return await prisma.$transaction(async (tx) => {
+      const [subscription] = await tx.$queryRaw`
+        SELECT "plan", "creditBalance", "currentPeriodStart"
+        FROM "Subscription"
+        WHERE "organizationId" = ${organizationId}
+        FOR UPDATE
+      `;
+      const now = new Date();
+      const debit = await getAddOnDebit(tx, organizationId, subscription, data.characterCount, now);
+      if (debit > 0) {
+        await tx.subscription.update({
+          where: { organizationId },
+          data: { creditBalance: { decrement: debit } },
+        });
+      }
+      return tx.episode.create({ data: { ...data, createdAt: now } });
+    }, { isolationLevel: 'ReadCommitted' });
   } catch (err) {
-    console.error(`[credits] failed to decrement ${amount} for org ${org.id}:`, err.message);
+    // An explicit quota rejection cannot have committed a draft. Remove the
+    // uploaded audio without masking the problem if storage cleanup fails.
+    if (err instanceof GenerationError) {
+      try {
+        const { error } = await supabaseAdmin.storage.from(AUDIO_BUCKET).remove([storagePath]);
+        if (error) console.warn('Unused audio cleanup failed:', error.message);
+      } catch (cleanupError) {
+        console.warn('Unused audio cleanup failed:', cleanupError.message);
+      }
+    }
+    throw err;
   }
 }
 

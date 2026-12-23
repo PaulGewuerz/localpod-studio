@@ -3,6 +3,7 @@ const router = require('express').Router();
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const prisma = require('../prisma');
 const requireActiveSubscription = require('../middleware/requireActiveSubscription');
+const requireAuth = require('../middleware/requireAuth');
 const { CREDIT_PACKS } = require('../utils/planLimits');
 
 const PRICE_IDS = {
@@ -86,7 +87,7 @@ router.post('/portal-session', requireActiveSubscription, async (req, res) => {
 // into session metadata so the webhook can credit the balance idempotently.
 router.post('/buy-credits', requireActiveSubscription, async (req, res) => {
   const { pack } = req.body;
-  const config = CREDIT_PACKS[pack];
+  const config = Object.hasOwn(CREDIT_PACKS, pack) && CREDIT_PACKS[pack];
   if (!config) return res.status(400).json({ error: `Unknown credit pack: ${pack}` });
 
   const priceId = process.env[config.priceEnv];
@@ -112,7 +113,7 @@ router.post('/buy-credits', requireActiveSubscription, async (req, res) => {
         characters: String(config.characters),
         organizationId: org.id,
       },
-      success_url: `${process.env.FRONTEND_URL || 'https://app.localpod.co'}/studio?nav=billing&credits=success`,
+      success_url: `${process.env.FRONTEND_URL || 'https://app.localpod.co'}/studio?nav=billing&credits=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${process.env.FRONTEND_URL || 'https://app.localpod.co'}/studio?nav=billing`,
     });
 
@@ -120,6 +121,29 @@ router.post('/buy-credits', requireActiveSubscription, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// A return URL alone is not proof of fulfillment. Check the purchase record
+// for this session and this organization before the Billing page shows success.
+router.get('/credit-purchases/:sessionId', requireAuth, async (req, res) => {
+  const { sessionId } = req.params;
+  if (!/^cs_(test|live)_[A-Za-z0-9_-]{8,240}$/.test(sessionId)) {
+    return res.status(400).json({ error: 'Invalid checkout session' });
+  }
+  res.set('Cache-Control', 'no-store');
+  const purchase = await prisma.creditPurchase.findFirst({
+    where: { stripeSessionId: sessionId, organizationId: req.user.organization.id },
+    select: {
+      characters: true,
+      organization: { select: { subscription: { select: { creditBalance: true } } } },
+    },
+  });
+  if (!purchase) return res.json({ status: 'pending' });
+  return res.json({
+    status: 'fulfilled',
+    characters: purchase.characters,
+    creditBalance: purchase.organization.subscription?.creditBalance ?? null,
+  });
 });
 
 module.exports = router;
